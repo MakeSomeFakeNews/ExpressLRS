@@ -1,0 +1,64 @@
+name: Site assets
+# Publishes our patched TX firmware as the "ble-raw" release, then assembles the web flasher assets from it
+on: push
+permissions:
+  contents: write
+  actions: read
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+jobs:
+  site-assets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Collect the patched TX firmware
+        run: |
+          set -euo pipefail
+          mkdir -p rel; echo '{}' > rel/manifest.json
+          for TAG in 4.0.0 4.0.1 4.1.0 4.2.0-RC1; do
+            read -r RUN SHA < <(gh run list --workflow build.yml --branch "corewing/$TAG-BLE" --status success --limit 1 --json databaseId,headSha --jq '.[0]|"\(.databaseId) \(.headSha)"')
+            test "$SHA" = "$(gh api "repos/$GH_REPO/commits/corewing/$TAG-BLE" --jq .sha)"
+            rm -rf dl zip; mkdir -p zip
+            gh run download "$RUN" -p 'temp-*' -D dl
+            for R in LBT FCC; do
+              mkdir -p zip/$R
+              find dl -type d -path "*/$R/Unified_ESP32*_TX" -exec cp -r {} zip/$R/ \;
+            done
+            for D in zip/*/*; do
+              for F in firmware bootloader partitions boot_app0; do test -s "$D/$F.bin"; done
+              grep -qa 'e66f3048-be0b-4fa3-bee7-a994bb621f75' "$D/firmware.bin"
+              grep -qa "$TAG-BLE" "$D/firmware.bin"
+            done
+            find zip -name '*.elrs' -delete
+            echo "$TAG $SHA $(ls -d zip/*/* | wc -l) targets"; ls zip/*
+            (cd zip && zip -qr9 "../rel/$TAG.zip" LBT FCC)
+            jq --arg t "$TAG" --arg s "$SHA" '.[$t]=$s' rel/manifest.json > m && mv m rel/manifest.json
+          done
+          cat rel/manifest.json
+      - name: Publish release
+        run: |
+          gh release delete ble-raw --cleanup-tag -y || true
+          gh release create ble-raw rel/* --target "$GITHUB_SHA" --prerelease --title "ExpressLRS TX firmware with raw channels in the BLE joystick" \
+            --notes "Unofficial builds of the ExpressLRS 4.x releases for ESP32 based TX modules, with the raw channels service from ExpressLRS/ExpressLRS#3950 added to the BLE joystick. Source: the corewing/*-BLE branches."
+      - name: Assemble the site assets
+        run: |
+          set -euo pipefail
+          bash get_artifacts.sh > log.txt 2>&1 || { tail -40 log.txt; exit 1; }
+          cd public/assets; du -sh . firmware backpack lua; jq . firmware/index.json
+          for H in $(jq -r '.tags[]' firmware/index.json); do test -d "firmware/$H/FCC"; done
+          for H in $(jq -r '.tags[]' backpack/index.json); do test -d "backpack/$H"; done
+          for H in $(jq -r '.bleRaw[]' firmware/index.json); do
+            for B in firmware/$H/*/Unified_ESP32*_TX/firmware.bin; do grep -qa 'e66f3048-be0b-4fa3-bee7-a994bb621f75' "$B" || { echo "not patched: $B"; exit 1; }; done
+          done
+          test -s firmware/hardware/targets.json; test -s lua/expresslrs-lua.zip
+          find . -type f | sort | xargs -d '\n' sha256sum > ../assets.sha256
+      - name: Pack what is missing locally
+        run: |
+          set -euo pipefail
+          cd public
+          # 3.0.0 - 3.5.6 are already on disk, and flasher.pyz isn't used by the site
+          jq -r '.tags|to_entries[]|select(.key|test("^3\\.[0-5]\\."))|"assets/firmware/"+.value' assets/firmware/index.json | sort -u > ../have.txt
+          tar --sort=name -X ../have.txt --exclude=flasher.pyz -cf ../a.tar assets assets.sha256
+          cd ..; ls -l a.tar; xz -T0 -9e --lzma2=dict=256MiB -k a.tar -c > site-assets.tar.xz; ls -l site-assets.tar.xz
+          gh release upload ble-raw site-assets.tar.xz --clobber
